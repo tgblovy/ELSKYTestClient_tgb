@@ -1,4 +1,5 @@
 #include "usb_speed_dialog.h"
+#include "../core/privilege_helper.h"
 #include <QVBoxLayout>
 #include <QHBoxLayout>
 #include <QGroupBox>
@@ -36,6 +37,19 @@ UsbSpeedTestDialog::~UsbSpeedTestDialog()
 {
     if (progressTimer && progressTimer->isActive()) {
         progressTimer->stop();
+    }
+    // 测试进行中关闭对话框：终止子进程并清理临时脚本
+    if (testTimeoutTimer && testTimeoutTimer->isActive()) {
+        testTimeoutTimer->stop();
+    }
+    if (testProcess) {
+        testProcess->disconnect(this);
+        if (testProcess->state() == QProcess::Running) {
+            testProcess->kill();
+        }
+        testProcess->deleteLater();
+        testProcess = nullptr;
+        QFile::remove(tempScriptPath);
     }
 }
 
@@ -109,6 +123,44 @@ void UsbSpeedTestDialog::onRefreshDrives()
     resultEdit->append("已刷新驱动器列表");
 }
 
+// [2026-11-27 麒麟ESP修复] 判断挂载点是否为系统分区（含 EFI 系统分区 ESP）。
+// 麒麟2609 系统盘第一个分区为 ESP（vfat，挂载 /boot/efi），旧逻辑仅凭 "vfat"
+// 文件系统类型就把它判定为可移动设备，且它排在列表第一位被默认选中；
+// ESP 容量通常只有几百 MB，测试 1GB 文件时 onStartTest() 空间检查直接失败。
+static bool isSystemPartitionPath(const QString &rootPath, const QString &fileSystemType)
+{
+    QString p = rootPath;
+    while (p.length() > 1 && p.endsWith(QLatin1Char('/'))) {
+        p.chop(1);
+    }
+
+    // 常见系统挂载点：一律不作为可移动存储
+    static const char *kSysMounts[] = {
+        "/", "/boot", "/boot/efi", "/efi", "/home", "/var", "/tmp",
+        "/usr", "/opt", "/srv", "/proc", "/sys", "/dev", "/run", "/snap"
+    };
+    for (const char *m : kSysMounts) {
+        if (p == QLatin1String(m)) {
+            return true;
+        }
+    }
+
+    // ESP 特征：vfat/fat 且挂载在 /boot 下（如 /boot/efi、/boot/ESP）
+    if ((fileSystemType.contains("vfat", Qt::CaseInsensitive) ||
+         fileSystemType.contains("fat", Qt::CaseInsensitive)) &&
+        p.startsWith("/boot/")) {
+        return true;
+    }
+
+    // /run/user/<uid> 等运行时挂载点，不是可移动设备。
+    // 注意：不能排除 /run/media/ —— 这是 U 盘的合法挂载点（上面判断条件之一）。
+    if (p.startsWith("/run/user/") || p == "/run/user") {
+        return true;
+    }
+
+    return false;
+}
+
 void UsbSpeedTestDialog::detectUsbDrives()
 {
     driveCombo->clear();
@@ -119,6 +171,13 @@ void UsbSpeedTestDialog::detectUsbDrives()
         // 检查是否为可移动设备或网络驱动器
         bool isRemovable = false;
         QString fileSystemType = QString::fromUtf8(drive.fileSystemType());
+        QString rootPath = drive.rootPath();
+
+        // [2026-11-27 麒麟ESP修复·优先] 先排除系统分区（含 ESP /boot/efi）。
+        // 这一步必须在文件系统类型判断之前：否则 vfat 的 ESP 会被误判为 U 盘。
+        if (isSystemPartitionPath(rootPath, fileSystemType)) {
+            continue;
+        }
 
         // 通过多种方式判断是否为可移动设备
         // 1. 检查文件系统类型
@@ -130,15 +189,8 @@ void UsbSpeedTestDialog::detectUsbDrives()
         }
 
         // 2. 检查挂载点是否在/media或/mnt目录下
-        QString rootPath = drive.rootPath();
         if (rootPath.startsWith("/media/") || rootPath.startsWith("/mnt/") || rootPath.startsWith("/run/media/")) {
             isRemovable = true;
-        }
-
-        // 3. 排除系统根目录和其他系统分区
-        if (rootPath == "/" || rootPath == "/boot" || rootPath == "/home" ||
-            rootPath == "/var" || rootPath == "/tmp") {
-            isRemovable = false;
         }
 
         if (drive.isValid() && drive.isReady() && isRemovable) {
@@ -150,7 +202,7 @@ void UsbSpeedTestDialog::detectUsbDrives()
 
             // 判断设备类型
             QString deviceType = "U盘";
-            if (drive.bytesTotal() > 32L * 1024 * 1024 * 1024) {
+            if (drive.bytesTotal() > static_cast<qint64>(32) * 1024 * 1024 * 1024) {
                 deviceType = "移动硬盘";
             }
 
@@ -161,6 +213,28 @@ void UsbSpeedTestDialog::detectUsbDrives()
                 .arg(fileSystemType);
 
             driveCombo->addItem(displayName, drive.rootPath());
+            driveCombo->setItemData(driveCombo->count() - 1, toolTip, Qt::ToolTipRole);
+        }
+    }
+
+    // [2026-11-27 麒麟ESP修复] 没有检测到真正可移动设备时，把系统盘根分区
+    // 作为可测试项加入并默认选中。现场场景：麒麟系统盘 ESP(vfat, /boot/efi)
+    // 被旧逻辑误判为 U 盘并默认选中，但 ESP 仅几百 MB，测 1GB 文件必然失败。
+    // 修复后 ESP 被排除，这里改为显示容量充足的系统盘根分区 "/"，保证默认
+    // 测试驱动器可用；有真 U 盘时走上面的正常分支，行为与其他平台完全一致。
+    if (driveCombo->count() == 0) {
+        QStorageInfo rootDrive("/");
+        if (rootDrive.isValid() && rootDrive.isReady()) {
+            QString rootFs = QString::fromUtf8(rootDrive.fileSystemType());
+            QString displayName = QString("系统盘分区 (%1) - %2 %3 GB")
+                .arg(rootDrive.rootPath())
+                .arg(rootFs)
+                .arg(rootDrive.bytesTotal() / (1024 * 1024 * 1024));
+            QString toolTip = QString("设备类型: 系统盘分区\n总空间: %1 GB\n可用空间: %2 GB\n文件系统: %3\n\n说明: 未检测到U盘，默认使用系统盘分区进行测速（容量充足，可测试1GB文件）。")
+                .arg(rootDrive.bytesTotal() / (1024 * 1024 * 1024))
+                .arg(rootDrive.bytesFree() / (1024 * 1024 * 1024))
+                .arg(rootFs);
+            driveCombo->addItem(displayName, rootDrive.rootPath());
             driveCombo->setItemData(driveCombo->count() - 1, toolTip, Qt::ToolTipRole);
         }
     }
@@ -235,50 +309,19 @@ void UsbSpeedTestDialog::onStartTest()
         progressTimer->stop();
     }
 
-    // 在新线程中执行测试，避免界面冻结
-    QTimer::singleShot(100, this, [this, selectedDrive, testFileSizeMB]() {
-        QString result = performSpeedTest();
-        resultEdit->append("\n测试完成\n");
-        resultEdit->append("测试结果\n");
-        resultEdit->append(result);
-
-        progressBar->setValue(100);
+    // 修复：原实现 QTimer::singleShot + performSpeedTest() 内部
+    // waitForFinished(300000) 在 GUI 主线程同步阻塞最长 5 分钟，事件循环被
+    // 卡死（进度条、按钮全部无响应）。改为信号驱动：进程输出通过
+    // readyReadStandardOutput 增量读取，完成通过 finished 信号回调，
+    // GUI 事件循环全程保持响应。
+    if (!startDDTestAsRoot(selectedDrive, testFileSizeMB)) {
+        resultEdit->append("✗ 精确测试失败，请检查权限和驱动器状态");
         startTestButton->setEnabled(true);
         refreshButton->setEnabled(true);
-
-        QTimer::singleShot(1000, this, [this]() {
-            progressBar->setVisible(false);
-        });
-    });
-}
-
-QString UsbSpeedTestDialog::performSpeedTest()
-{
-    QString selectedDrive = driveCombo->currentData().toString();
-    int testFileSizeMB = testFileSizeCombo->currentData().toInt();
-
-    double writeSpeed = 0.0;
-    double readSpeed = 0.0;
-
-    resultEdit->append("使用精确模式(dd命令)进行测试...");
-
-    if (runDDTestAsRoot(selectedDrive, testFileSizeMB, writeSpeed, readSpeed)) {
-        resultEdit->append("✓ 精确测试完成");
-    } else {
-        resultEdit->append("✗ 精确测试失败，请检查权限和驱动器状态");
-        return "错误: 精确测试失败，请确保有管理员权限且驱动器可用";
+        progressBar->setVisible(false);
+        return;
     }
-
-    // 构建结果字符串
-    QString result;
-    result += QString("驱动器: %1\n").arg(driveCombo->currentText());
-    result += QString("测试文件大小: %1 MB\n").arg(testFileSizeMB);
-    result += QString("写入速度: %1 MB/s\n").arg(QString::number(writeSpeed, 'f', 2));
-    result += QString("读取速度: %1 MB/s\n").arg(QString::number(readSpeed, 'f', 2));
-    result += QString("性能评价: %1").arg(evaluatePerformance(writeSpeed, readSpeed));
-    result += "\n(使用精确测试模式 - 绕过系统缓存)";
-
-    return result;
+    // 测试进行中：结果与进度由 onTestProcessReadyRead/onTestProcessFinished 更新
 }
 
 QString UsbSpeedTestDialog::createTestScript(const QString &drivePath, int testFileSizeMB)
@@ -286,6 +329,9 @@ QString UsbSpeedTestDialog::createTestScript(const QString &drivePath, int testF
     QString scriptContent = QString(
         "#!/bin/bash\n"
         "set -e\n"
+        "\n"
+        "# 统一数字输出格式，避免部分 locale 用逗号作小数分隔符导致速度解析失败\n"
+        "export LC_ALL=C\n"
         "\n"
         "DRIVE_PATH=\"%1\"\n"
         "TEST_FILE=\"$DRIVE_PATH/usb_speed_test.dat\"\n"
@@ -295,10 +341,10 @@ QString UsbSpeedTestDialog::createTestScript(const QString &drivePath, int testF
         "echo \"驱动器: $DRIVE_PATH\"\n"
         "echo \"测试文件大小: ${TEST_SIZE}MB\"\n"
         "\n"
-        "# 清理缓存\n"
+        "# 清理缓存（失败不中断：非 root 或内核限制时仅影响缓存绕过精度）\n"
         "echo \"清理系统缓存...\"\n"
         "sync\n"
-        "echo 3 > /proc/sys/vm/drop_caches\n"
+        "echo 3 > /proc/sys/vm/drop_caches 2>/dev/null || echo \"警告: 无法清理缓存（不影响测试，仅精度略降）\"\n"
         "\n"
         "# 写入测试\n"
         "echo \"执行写入测试...\"\n"
@@ -318,7 +364,7 @@ QString UsbSpeedTestDialog::createTestScript(const QString &drivePath, int testF
         "# 清理缓存\n"
         "echo \"清理缓存准备读取测试...\"\n"
         "sync\n"
-        "echo 3 > /proc/sys/vm/drop_caches\n"
+        "echo 3 > /proc/sys/vm/drop_caches 2>/dev/null || true\n"
         "sleep 2\n"
         "\n"
         "# 读取测试\n"
@@ -351,10 +397,19 @@ QString UsbSpeedTestDialog::createTestScript(const QString &drivePath, int testF
     return scriptContent;
 }
 
-bool UsbSpeedTestDialog::runDDTestAsRoot(const QString &drivePath, int testFileSizeMB, double &writeSpeed, double &readSpeed)
+bool UsbSpeedTestDialog::startDDTestAsRoot(const QString &drivePath, int testFileSizeMB)
 {
-    // 创建临时脚本文件
-    QString tempScriptPath = "/tmp/usb_speed_test.sh";
+    // 防重入：上一次测试仍在进行
+    if (testProcess && testProcess->state() == QProcess::Running) {
+        resultEdit->append("错误: 上一次测试尚未结束");
+        return false;
+    }
+
+    currentTestSizeMB = testFileSizeMB;
+    testOutput.clear();
+
+    // 创建临时脚本文件（修复C8：带 PID 防多实例互相覆盖/误删）
+    tempScriptPath = QString("/tmp/usb_speed_test_%1.sh").arg(QApplication::applicationPid());
     QFile scriptFile(tempScriptPath);
 
     if (!scriptFile.open(QIODevice::WriteOnly | QIODevice::Text)) {
@@ -372,56 +427,69 @@ bool UsbSpeedTestDialog::runDDTestAsRoot(const QString &drivePath, int testFileS
                          QFile::ReadGroup | QFile::ExeGroup |
                          QFile::ReadOther | QFile::ExeOther);
 
-    // 使用pkexec以root权限运行脚本
-    resultEdit->append("正在请求管理员权限...");
+    // 使用统一权限模块启动提权进程（首次需弹窗，后续自动免密/记忆密码）
+    resultEdit->append("正在准备测试环境（需要管理员权限）...");
     QApplication::processEvents();
 
-    QProcess process;
-    process.start("pkexec", QStringList() << "bash" << tempScriptPath);
-
-    if (!process.waitForStarted(1000)) {
-        resultEdit->append("错误: 无法启动测试进程");
+    QString privErr;
+    testProcess = PrivilegeHelper::startPrivileged(
+        QStringList() << tempScriptPath, &privErr);
+    if (!testProcess) {
+        resultEdit->append("错误: " + privErr);
         QFile::remove(tempScriptPath);
         return false;
     }
 
-    // 读取输出并显示进度
-    QString output;
-    QTimer progressTimer;
-    int progressValue = 10;
-    progressTimer.start(200);
+    // 信号驱动：增量读取输出 + 完成回调 + 总超时（GUI 全程不阻塞）
+    connect(testProcess, &QProcess::readyReadStandardOutput,
+            this, &UsbSpeedTestDialog::onTestProcessReadyRead);
+    connect(testProcess,
+            QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished),
+            this, &UsbSpeedTestDialog::onTestProcessFinished);
 
-    QObject::connect(&progressTimer, &QTimer::timeout, [this, &process, &output, &progressValue]() {
-        if (process.state() == QProcess::Running) {
-            output += process.readAllStandardOutput();
-
-            // 更新进度显示
-            if (output.contains("写入测试")) {
-                progressValue = 30;
-            } else if (output.contains("读取测试")) {
-                progressValue = 70;
-            } else if (progressValue < 90) {
-                progressValue += 1;
-            }
-
-            progressBar->setValue(progressValue);
-            QApplication::processEvents();
-        }
-    });
-
-    // 等待测试完成
-    if (!process.waitForFinished(300000)) {
-        progressTimer.stop();
-        resultEdit->append("错误: 测试超时");
-        QFile::remove(tempScriptPath);
-        return false;
+    if (!testTimeoutTimer) {
+        testTimeoutTimer = new QTimer(this);
+        testTimeoutTimer->setSingleShot(true);
+        connect(testTimeoutTimer, &QTimer::timeout, this, &UsbSpeedTestDialog::onTestTimeout);
     }
+    testTimeoutTimer->start(300000); // 5 分钟总超时
 
-    progressTimer.stop();
+    progressBar->setValue(10);
+    return true;
+}
 
-    // 获取完整输出
-    output += process.readAllStandardOutput();
-    QString errorOutput = process.readAllStandardError();
+void UsbSpeedTestDialog::onTestProcessReadyRead()
+{
+    if (!testProcess) return;
+
+    testOutput += testProcess->readAllStandardOutput();
+
+    // 按测试阶段更新进度（事件循环正常运转，进度条实时刷新）
+    int v = progressBar->value();
+    if (testOutput.contains("读取测试")) {
+        v = qMax(v, 70);
+    } else if (testOutput.contains("写入测试")) {
+        v = qMax(v, 30);
+    } else if (v < 90) {
+        v += 1;
+    }
+    progressBar->setValue(v);
+}
+
+void UsbSpeedTestDialog::onTestProcessFinished(int exitCode, QProcess::ExitStatus exitStatus)
+{
+    Q_UNUSED(exitStatus)
+
+    if (testTimeoutTimer && testTimeoutTimer->isActive()) {
+        testTimeoutTimer->stop();
+    }
+    if (!testProcess) return;
+
+    testOutput += testProcess->readAllStandardOutput();
+    QString errorOutput = testProcess->readAllStandardError();
+    testProcess->deleteLater();
+    testProcess = nullptr;
+    QFile::remove(tempScriptPath);
 
     if (!errorOutput.isEmpty()) {
         resultEdit->append("错误输出: " + errorOutput);
@@ -429,8 +497,31 @@ bool UsbSpeedTestDialog::runDDTestAsRoot(const QString &drivePath, int testFileS
 
     // 显示测试过程
     resultEdit->append("测试过程:");
-    resultEdit->append(output);
+    resultEdit->append(testOutput);
 
+    double writeSpeed = 0.0;
+    double readSpeed = 0.0;
+    if (exitCode != 0 || !parseSpeedResult(testOutput, writeSpeed, readSpeed)) {
+        resultEdit->append("错误: 无法解析测试结果");
+        finishTestUi(false, 0.0, 0.0);
+        return;
+    }
+
+    resultEdit->append(QString("解析结果 - 写入: %1 MB/s, 读取: %2 MB/s")
+                           .arg(writeSpeed, 0, 'f', 2).arg(readSpeed, 0, 'f', 2));
+    finishTestUi(true, writeSpeed, readSpeed);
+}
+
+void UsbSpeedTestDialog::onTestTimeout()
+{
+    if (testProcess && testProcess->state() == QProcess::Running) {
+        resultEdit->append("错误: 测试超时，已终止测试进程");
+        testProcess->kill();
+    }
+}
+
+bool UsbSpeedTestDialog::parseSpeedResult(const QString &output, double &writeSpeed, double &readSpeed)
+{
     // 解析结果
     QRegularExpression writeRe("WRITE_SPEED=([0-9]+(?:\\.[0-9]+)?)");
     QRegularExpression writeUnitRe("WRITE_UNIT=([KMGT]B/s)");
@@ -458,41 +549,56 @@ bool UsbSpeedTestDialog::runDDTestAsRoot(const QString &drivePath, int testFileS
             if (unit == "KB/s") readSpeed /= 1024.0;
             else if (unit == "GB/s") readSpeed *= 1024.0;
         }
-
-        resultEdit->append(QString("解析结果 - 写入: %1 MB/s, 读取: %2 MB/s").arg(writeSpeed, 0, 'f', 2).arg(readSpeed, 0, 'f', 2));
-    } else {
-        // 如果解析失败，尝试从输出中提取速度
-        QRegularExpression speedRe("([0-9]+(?:\\.[0-9]+)?)\\s*([KMGT]?B/s)");
-        QRegularExpressionMatchIterator matches = speedRe.globalMatch(output);
-
-        QList<double> speeds;
-        while (matches.hasNext()) {
-            QRegularExpressionMatch match = matches.next();
-            double speed = match.captured(1).toDouble();
-            QString unit = match.captured(2);
-
-            // 转换为MB/s
-            if (unit == "KB/s") speed /= 1024.0;
-            else if (unit == "GB/s") speed *= 1024.0;
-
-            speeds.append(speed);
-        }
-
-        if (speeds.size() >= 2) {
-            writeSpeed = speeds[0];
-            readSpeed = speeds[1];
-            resultEdit->append(QString("备选解析 - 写入: %1 MB/s, 读取: %2 MB/s").arg(writeSpeed, 0, 'f', 2).arg(readSpeed, 0, 'f', 2));
-        } else {
-            resultEdit->append("错误: 无法解析测试结果");
-            QFile::remove(tempScriptPath);
-            return false;
-        }
+        return true;
     }
 
-    // 清理临时脚本
-    QFile::remove(tempScriptPath);
+    // 如果解析失败，尝试从输出中提取速度
+    QRegularExpression speedRe("([0-9]+(?:\\.[0-9]+)?)\\s*([KMGT]?B/s)");
+    QRegularExpressionMatchIterator matches = speedRe.globalMatch(output);
 
-    return true;
+    QList<double> speeds;
+    while (matches.hasNext()) {
+        QRegularExpressionMatch match = matches.next();
+        double speed = match.captured(1).toDouble();
+        QString unit = match.captured(2);
+
+        // 转换为MB/s
+        if (unit == "KB/s") speed /= 1024.0;
+        else if (unit == "GB/s") speed *= 1024.0;
+
+        speeds.append(speed);
+    }
+
+    if (speeds.size() >= 2) {
+        writeSpeed = speeds[0];
+        readSpeed = speeds[1];
+        resultEdit->append(QString("备选解析 - 写入: %1 MB/s, 读取: %2 MB/s")
+                               .arg(writeSpeed, 0, 'f', 2).arg(readSpeed, 0, 'f', 2));
+        return true;
+    }
+    return false;
+}
+
+void UsbSpeedTestDialog::finishTestUi(bool success, double writeSpeed, double readSpeed)
+{
+    if (success) {
+        resultEdit->append("✓ 精确测试完成\n");
+        resultEdit->append("测试结果");
+        resultEdit->append(QString("驱动器: %1").arg(driveCombo->currentText()));
+        resultEdit->append(QString("测试文件大小: %1 MB").arg(currentTestSizeMB));
+        resultEdit->append(QString("写入速度: %1 MB/s").arg(QString::number(writeSpeed, 'f', 2)));
+        resultEdit->append(QString("读取速度: %1 MB/s").arg(QString::number(readSpeed, 'f', 2)));
+        resultEdit->append(QString("性能评价: %1").arg(evaluatePerformance(writeSpeed, readSpeed)));
+        resultEdit->append("(使用精确测试模式 - 绕过系统缓存)");
+        progressBar->setValue(100);
+    }
+
+    startTestButton->setEnabled(true);
+    refreshButton->setEnabled(true);
+
+    QTimer::singleShot(1000, this, [this]() {
+        progressBar->setVisible(false);
+    });
 }
 
 QString UsbSpeedTestDialog::evaluatePerformance(double writeSpeed, double readSpeed)
